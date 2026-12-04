@@ -1,0 +1,23 @@
+# Generated fnOS packages and icons
+/dist/
+/ICON.PNG
+/ICON_256.PNG
+/app/ui/images/icon_64.png
+/app/ui/images/icon_256.png
+
+# Runtime secrets and mutable application state
+bridge-config.json
+admin-token.txt
+*.log
+.env
+.env.*
+!.env.example
+
+# Local build and verification workspaces
+.build.*/
+.verify-*/
+
+# Host diagnostics and downloaded/compiled review material
+/diagnostics/
+/.db-online-review-*/
+/.ui-upgrade-review-*/
