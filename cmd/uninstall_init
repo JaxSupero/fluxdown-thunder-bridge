@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stop only the process recorded by this package.
+"$(dirname "$0")/main" stop >/dev/null 2>&1 || true
+exit 0

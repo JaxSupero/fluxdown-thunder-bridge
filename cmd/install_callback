@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+: "${TRIM_APPDEST:?Missing application target}"
+: "${TRIM_PKGHOME:?Missing application home}"
+: "${TRIM_PKGVAR:?Missing application data directory}"
+export BRIDGE_CONFIG="$TRIM_PKGHOME/bridge-config.json"
+export BRIDGE_ADMIN_TOKEN_FILE="$TRIM_PKGHOME/admin-token.txt"
+export wizard_admin_token
+NODE_BIN=/var/apps/nodejs_v24/target/bin/node
+if [ ! -x "$NODE_BIN" ]; then NODE_BIN="$(command -v node)"; fi
+"$NODE_BIN" --input-type=module <<'JS'
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const { loadOrCreateConfig } = await import(pathToFileURL(path.join(process.env.TRIM_APPDEST, 'server.mjs')).href);
+loadOrCreateConfig(process.env.BRIDGE_CONFIG, process.env.BRIDGE_ADMIN_TOKEN_FILE, process.env.wizard_admin_token || '');
+JS
+mkdir -p "$TRIM_PKGVAR"
+echo "$(date '+%F %T') FluxDown Thunder Bridge installed; API port 2346, admin port 2347." >> "$TRIM_PKGVAR/install.log"
+echo "FluxDown 迅雷兼容桥已安装。请用安装时设置的管理令牌打开管理页，配置 FluxDown 地址和 token。"

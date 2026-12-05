@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "fluxdown-thunder-bridge.Main": {
+            "title": "FluxDown 迅雷兼容桥设置",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "",
+            "port": "2347",
+            "url": "/",
+            "allUsers": false
+        }
+    }
+}

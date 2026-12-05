@@ -1,0 +1,9 @@
+#!/bin/bash
+# This package must not stop or alter the existing Thunder service/container.
+if [[ ! "${wizard_admin_token:-}" =~ ^[A-Za-z0-9._~-]{16,128}$ ]]; then
+    message="请设置 16–128 位管理令牌，仅使用英文字母、数字或 . _ ~ -"
+    echo "$message" >&2
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then printf '%s\n' "$message" > "$TRIM_TEMP_LOGFILE"; fi
+    exit 1
+fi
+exit 0

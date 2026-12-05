@@ -1,0 +1,4 @@
+#!/bin/bash
+set -u
+echo "$(date '+%F %T') FluxDown Thunder Bridge upgraded." >> "${TRIM_PKGVAR:-/tmp/fluxdown-thunder-bridge}/install.log" 2>/dev/null || true
+exit 0

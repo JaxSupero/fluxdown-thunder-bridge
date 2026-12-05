@@ -1,0 +1,3 @@
+#!/bin/bash
+# Upgrade hook intentionally leaves the current process and user configuration alone.
+exit 0

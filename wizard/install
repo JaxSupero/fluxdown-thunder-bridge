@@ -1,0 +1,24 @@
+[
+    {
+        "stepTitle": "服务说明",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "此原生应用在 <b>2346</b> 提供 DB Online 所需的迅雷兼容 API，并把新增任务交给 FluxDown。它不会停止或修改现有的迅雷容器（2345）。安装后，在 DB Online 的迅雷设置中改为 <b>192.168.1.2:2346</b>。"
+            },
+            {
+                "type": "tips",
+                "helpText": "FluxDown 地址、访问令牌和下载目录在管理页配置。请在下面设置管理令牌，安装后用它登录管理页；此令牌与 FluxDown 的访问令牌不同。"
+            },
+            {
+                "type": "password",
+                "field": "wizard_admin_token",
+                "label": "管理令牌（16–128 位）",
+                "rules": [
+                    { "required": true, "message": "请设置管理令牌并妥善保存" },
+                    { "pattern": "^[A-Za-z0-9._~-]{16,128}$", "message": "请输入 16–128 位英文字母、数字或 . _ ~ -" }
+                ]
+            }
+        ]
+    }
+]
