@@ -291,7 +291,7 @@ function listResources(body) {
     if (typeof value === 'string') {
       const trimmed = value.trim();
       if (!trimmed) return;
-      if (/^[\[{"]/.test(trimmed)) {
+      if (/^[\[{\"]/.test(trimmed)) {
         try {
           const decoded = JSON.parse(trimmed);
           if (decoded !== value) scan(decoded, inheritedName, depth + 1, key);
