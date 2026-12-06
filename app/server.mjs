@@ -248,15 +248,30 @@ function extractPhaseAction(body) {
 function validateDownloadUrl(value) {
   const url = String(value ?? '').trim();
   if (!url || url.length > 8192) throw Object.assign(new Error('missing or invalid url'), { statusCode: 400 });
+  // ed2k uses pipe-delimited fields, not a WHATWG URL host. Keep the original
+  // link for FluxDown; decode only the display name in resourceName().
+  if (/^ed2k:/i.test(url)) {
+    const match = /^ed2k:\/\/\|file\|([^|]+)\|(\d+)\|[a-f0-9]{32}\|(?:[a-z][a-z0-9]*=[^|]*\|)*\/(?:\|sources,[^|]+\|\/)?$/i.exec(url);
+    if (!match || !match[1].trim() || /[\u0000-\u001f\u007f]/.test(url) || BigInt(match[2]) > 18446744073709551615n) {
+      throw Object.assign(new Error('invalid ed2k file link'), { statusCode: 400 });
+    }
+    return { url, parsed: { protocol: 'ed2k:', fileName: match[1] } };
+  }
   let parsed;
   try { parsed = new URL(url); } catch { throw Object.assign(new Error('invalid URL'), { statusCode: 400 }); }
-  if (!['http:', 'https:', 'ftp:', 'magnet:', 'ed2k:'].includes(parsed.protocol)) {
+  if (!['http:', 'https:', 'ftp:', 'magnet:'].includes(parsed.protocol)) {
     throw Object.assign(new Error(`unsupported URL scheme: ${parsed.protocol}`), { statusCode: 400 });
   }
   return { url, parsed };
 }
 
 function resourceName(parsed, index) {
+  if (parsed.protocol === 'ed2k:') {
+    let name = parsed.fileName;
+    try { name = decodeURIComponent(name); } catch {}
+    name = path.basename(name.replace(/\\/g, '/')).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    return name && name !== '.' && name !== '..' ? name : `download-${index + 1}`;
+  }
   const magnetName = parsed.protocol === 'magnet:' ? parsed.searchParams.get('dn') : '';
   if (magnetName) return magnetName;
   const base = path.basename(parsed.pathname || '');
@@ -276,14 +291,17 @@ function listResources(body) {
     if (typeof value === 'string') {
       const trimmed = value.trim();
       if (!trimmed) return;
-      if (/^[\[{\"]/.test(trimmed)) {
+      if (/^[\[{"]/.test(trimmed)) {
         try {
           const decoded = JSON.parse(trimmed);
           if (decoded !== value) scan(decoded, inheritedName, depth + 1, key);
         } catch {}
       }
-      // Thunder resource/list sends URLs as one space-delimited string.
-      const candidates = /^(?:urls|links)$/i.test(key) ? trimmed.split(/\s+/) : [trimmed];
+      // Thunder separates links with whitespace, but ed2k filenames may contain
+      // literal spaces before the next pipe delimiter.
+      const candidates = /^(?:urls|links)$/i.test(key)
+        ? trimmed.match(/ed2k:\/\/\|file\|[^|\r\n]*\|\S*|\S+/gi) || []
+        : [trimmed];
       for (const candidate of candidates) {
         if (!/^(?:https?|ftp|magnet|ed2k):/i.test(candidate)) continue;
         const { url, parsed } = validateDownloadUrl(candidate);
@@ -425,7 +443,7 @@ export function createBridge(initialConfig, options = {}) {
     const localPath = pathname === API_PREFIX ? '/' : pathname.startsWith(`${API_PREFIX}/`) ? pathname.slice(API_PREFIX.length) : pathname;
 
     if (localPath === '/healthz' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, name: 'fluxdown-thunder-bridge', version: '0.1.0-6' });
+      sendJson(res, 200, { ok: true, name: 'fluxdown-thunder-bridge', version: '0.1.0-7' });
       return;
     }
     if (pathname === '/' && req.method === 'GET') {

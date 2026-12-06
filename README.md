@@ -38,9 +38,9 @@ DB Online → http://192.168.1.2:2346（迅雷兼容 API）→ FluxDown 管理 A
 ## 本地测试与构建
 
 ```bash
-node --test tests/bridge.test.mjs
+node --test tests/*.test.mjs
 bash scripts/build-fpk.sh
-python3 scripts/verify-fpk.py dist/fnos-fluxdown-thunder-bridge_v0.1.0-6.fpk
+python3 scripts/verify-fpk.py dist/fnos-fluxdown-thunder-bridge_v0.1.0-7.fpk
 ```
 
 构建需要 fnOS 官方 `fnpack` 和 Python 3。运行服务只依赖 fnOS 应用中心的 Node.js v24；不依赖 Docker。
@@ -48,6 +48,12 @@ python3 scripts/verify-fpk.py dist/fnos-fluxdown-thunder-bridge_v0.1.0-6.fpk
 构建产物位于 `dist/`，附带 SHA-256 校验文件。默认使用 `fnpack build --nosign` 生成供本机测试的未签名包；安装时需允许本地未签名应用。如果系统强制要求开发者签名，需提供自己的开发者证书后重新构建。脚本不会创建或修改证书；已有证书时可用 `FPK_SIGN=1 bash scripts/build-fpk.sh` 构建签名包。
 
 `verify-fpk.py` 先检查外层包和内层应用文件的目录、普通文件及生命周期脚本权限，再在临时目录解包，使用随机回环端口验证安装初始化、升级配置保留、首页 JWT 鉴权、启动、状态、停止、私有配置权限和过期 PID 保护。此验证模拟生命周期脚本，不覆盖 fnOS 应用中心的实际升级事务、权限处理和回滚；不会安装到 fnOS 应用中心或创建真实下载任务。
+
+## v0.1.0-7 ed2k 文件链接兼容
+
+修复标准 `ed2k://|file|文件名|大小|MD4|/` 被通用 URL 解析器拒绝并返回 `invalid URL` 的问题。资源预解析和创建任务均按 ed2k 文件链接格式校验，识别文件名中的原始空格、中文及百分号编码；批量资源预解析保留 ed2k 文件名中的空格。链接只去掉两端空白，其余内容原样交给 FluxDown，避免改写文件标识或可选扩展字段。展示名称单独解码，无法按 UTF-8 解码时保留原值。
+
+此修复覆盖桥接接口的解析与转发。资源预解析不会创建下载；实际 ed2k 下载仍依赖所用 FluxDown 版本的引擎支持和来源可用性。桥接器不会把 ed2k 的 MD4 当成通用文件校验和发送。升级包保留已有配置，无需卸载应用。
 
 ## v0.1.0-6 迅雷资源列表协议兼容
 
@@ -81,6 +87,6 @@ v0.1.0-6 保留此前的 PanAuth 修复和安装包权限调整，应用标识�
 
 此桥接器只把 URL/磁力下载请求转成 FluxDown 创建任务，不会调用迅雷云服务。目标目录采用单一配置的 FluxDown 保存目录；多层迅雷目录树和云盘取回并不映射为 FluxDown 功能。当前 FluxDown REST 任务 DTO 不提供实时速度，因此迅雷兼容列表中的下载速度可能为 0；进度由已下载字节数和总字节数计算为整数百分比。
 
-已完成本地模拟上游的接口测试及解包启动验证。v0.1.0-6 尚未在不同 DB Online 安装环境中验证；请求与响应结构依据公开迅雷客户端的 `parseResources`，但本桥只返回 URL 级节点，不生成真实 BT 子文件元数据。没有安装应用、修改 DB Online 设置或创建真实 FluxDown 下载。
+已完成本地模拟上游的接口测试及解包启动验证。v0.1.0-7 尚未在不同 DB Online 安装环境中验证；请求与响应结构依据公开迅雷客户端的 `parseResources`，但本桥只返回 URL 级节点，不生成真实 BT 子文件元数据。没有安装应用、修改 DB Online 设置或创建真实 FluxDown 下载。
 
 迅雷资源列表协议形状参考[公开迅雷 HTTP 客户端](https://github.com/moonlightMing/nas-xunlei-helper/blob/main/utils/xunleiApi.ts)；其余兼容行为以本项目实现和测试为准。

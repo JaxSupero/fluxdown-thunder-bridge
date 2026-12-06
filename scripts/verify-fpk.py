@@ -122,6 +122,17 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
         request = urllib.request.Request(f'http://127.0.0.1:{api_port}/device/v1/get_config', headers={'pan-auth': pan_auth})
         with urllib.request.urlopen(request, timeout=4) as response:
             assert json.load(response)['device']['name'] == 'FluxDown'
+        # Resource discovery exercises the packaged parser without an upstream
+        # request or download, including an ed2k filename containing a space.
+        ed2k_url = 'ed2k://|file|Verification sample.bin|123|0123456789abcdef0123456789abcdef|/'
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{api_port}/drive/v1/resource/list',
+            data=json.dumps({'urls': ed2k_url}).encode(),
+            headers={'pan-auth': pan_auth, 'content-type': 'application/json'},
+        )
+        with urllib.request.urlopen(request, timeout=4) as response:
+            resource = json.load(response)['list']['resources'][0]
+            assert resource['name'] == 'Verification sample.bin' and resource['meta']['url'] == ed2k_url
         admin_token = (home / 'admin-token.txt').read_text().strip()
         assert admin_token == cfg['adminToken'] == env['wizard_admin_token'] and len(admin_token) >= 16
         for name in ['bridge-config.json', 'admin-token.txt']:
@@ -146,4 +157,4 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
             sentinel.wait(timeout=5)
     finally:
         run('stop')
-    print('FPK verified: metadata, payload, portable archive permissions, install wizard token, upgrade configuration retention, homepage JWT authentication, start/status/stop, private config, stale PID protection.')
+    print('FPK verified: metadata, payload, portable archive permissions, install wizard token, upgrade configuration retention, homepage JWT authentication, ed2k resource pre-parsing, start/status/stop, private config, stale PID protection.')

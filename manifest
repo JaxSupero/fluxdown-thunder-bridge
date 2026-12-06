@@ -1,5 +1,5 @@
 appname               = fluxdown-thunder-bridge
-version               = 0.1.0-6
+version               = 0.1.0-7
 display_name          = "FluxDown 迅雷兼容桥"
 desc                  = "为 DB Online 提供迅雷兼容接口，将下载任务直接转发至 FluxDown 管理 API。默认监听 2346，不占用现有迅雷 2345。"
 platform              = all
