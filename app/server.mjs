@@ -4,6 +4,8 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { openFluxdownRpc } from './fluxdown-rpc.mjs';
+import { createMigrationController, validateDirectory, validateMigrationConfig } from './migration.mjs';
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 const API_PREFIX = '/webman/3rdparty/pan-xunlei-com/index.cgi';
@@ -21,6 +23,7 @@ function defaultConfig() {
     fluxdownBaseUrl: '',
     fluxdownToken: '',
     saveDir: '',
+    migration: { enabled: false, targetDir: '' },
     segments: 8,
     timeoutSeconds: 20,
     deviceTarget: 'device_id#fluxdown-bridge',
@@ -37,8 +40,21 @@ function configPath() {
 
 function writePrivateFile(filename, content) {
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(filename, content, { mode: 0o600 });
-  try { fs.chmodSync(filename, 0o600); } catch {}
+  const temporary = `${filename}.${crypto.randomUUID()}.tmp`;
+  let fd;
+  try {
+    fd = fs.openSync(temporary, 'wx', 0o600);
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temporary, filename);
+    const directory = fs.openSync(path.dirname(filename), 'r');
+    try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
 }
 
 export function loadOrCreateConfig(filename = configPath(), adminTokenFilename = process.env.BRIDGE_ADMIN_TOKEN_FILE, initialAdminToken = '') {
@@ -55,6 +71,7 @@ export function loadOrCreateConfig(filename = configPath(), adminTokenFilename =
   }
   if (!cfg.apiToken) cfg.apiToken = crypto.randomBytes(32).toString('hex');
   if (!cfg.adminToken) cfg.adminToken = crypto.randomBytes(32).toString('hex');
+  cfg.migration = { enabled: false, targetDir: '', ...cfg.migration };
   if (!Array.isArray(cfg.trustedCidrs)) cfg.trustedCidrs = DEFAULT_TRUSTED_CIDRS;
   writePrivateFile(filename, `${JSON.stringify(cfg, null, 2)}\n`);
   if (adminTokenFilename) writePrivateFile(adminTokenFilename, `${cfg.adminToken}\n`);
@@ -169,6 +186,17 @@ function cleanBaseUrl(value) {
   return parsed.toString().replace(/\/$/, '');
 }
 
+function validateFluxdownToken(value) {
+  try {
+    if (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error();
+    const token = value.trim();
+    http.validateHeaderValue('Authorization', `Bearer ${token}`);
+    return token;
+  } catch {
+    throw Object.assign(new Error('FluxDown 访问令牌格式无效：最长 4096 字符，不能含换行或控制字符'), { statusCode: 400 });
+  }
+}
+
 function normalizeStatus(value) {
   const status = String(value || '').toLowerCase();
   if (['pending', 'queued', 'waiting', '0'].includes(status)) return 'PHASE_TYPE_PENDING';
@@ -209,7 +237,7 @@ function urlTask(task, cfg) {
       url,
       file_id: id,
       parent_folder_id: cfg.directoryId,
-      parent_folder_path: cfg.saveDir || '/downloads',
+      parent_folder_path: String(task?.saveDir ?? params.saveDir ?? cfg.saveDir ?? ''),
       total_file_count: '0',
       mime_type: '',
     },
@@ -359,34 +387,125 @@ function listResources(body) {
 
 export function createBridge(initialConfig, options = {}) {
   let cfg = { ...defaultConfig(), ...initialConfig };
+  cfg.migration = { enabled: false, targetDir: '', ...cfg.migration };
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   const persist = options.persistConfig || (async () => {});
+  const openRpc = options.openRpc || openFluxdownRpc;
+  const shutdown = new AbortController();
+  let detectedDirectory;
+  let configWrites = Promise.resolve();
+  const starts = new Set();
+  let stopPromise;
 
-  async function fluxdown(pathname, init = {}) {
-    if (!cfg.fluxdownBaseUrl || !cfg.fluxdownToken) {
+  function snapshotConfig() {
+    return { ...cfg, migration: { ...cfg.migration }, trustedCidrs: [...cfg.trustedCidrs] };
+  }
+
+  function sameUpstream(left, right) {
+    return left.fluxdownBaseUrl === right.fluxdownBaseUrl && left.fluxdownToken === right.fluxdownToken;
+  }
+
+  async function queryDefaultDirectory(config = snapshotConfig(), signal = shutdown.signal) {
+    if (!config.fluxdownBaseUrl || !config.fluxdownToken) {
       throw Object.assign(new Error('FluxDown 地址和访问令牌尚未配置'), { statusCode: 503 });
     }
-    const base = cleanBaseUrl(cfg.fluxdownBaseUrl);
-    const url = new URL(`${base}${pathname.startsWith('/') ? pathname : `/${pathname}`}`);
-    const response = await fetchImpl(url, {
-      ...init,
-      signal: AbortSignal.timeout(Math.max(1000, Number(cfg.timeoutSeconds || 20) * 1000)),
-      headers: {
-        authorization: `Bearer ${cfg.fluxdownToken}`,
-        accept: 'application/json',
-        ...(init.body ? { 'content-type': 'application/json' } : {}),
-        ...(init.headers || {}),
-      },
-    });
-    const text = await response.text();
+    let rpc;
+    try {
+      rpc = await openRpc(config, { signal });
+      const stats = await rpc.call('daemon.runtime.stats', {}, { signal });
+      let saveDir;
+      try { saveDir = validateDirectory(stats?.saveDir); }
+      catch {
+        throw Object.assign(new Error('FluxDown 未返回有效下载目录；请手动填写'), { statusCode: 502 });
+      }
+      const result = { saveDir, version: rpc.hello?.serviceVersion || '' };
+      detectedDirectory = { config, ...result, expiresAt: Date.now() + 30_000 };
+      return result;
+    } finally { rpc?.close(); }
+  }
+
+  async function actualDirectory(config = snapshotConfig(), signal = shutdown.signal) {
+    const configured = String(config.saveDir || '').trim();
+    if (configured) return configured;
+    if (detectedDirectory && detectedDirectory.expiresAt > Date.now() && sameUpstream(detectedDirectory.config, config)) {
+      return detectedDirectory.saveDir;
+    }
+    return (await queryDefaultDirectory(config, signal)).saveDir;
+  }
+
+  async function fluxdown(pathname, init = {}, config = snapshotConfig()) {
+    if (!config.fluxdownBaseUrl || !config.fluxdownToken) {
+      throw Object.assign(new Error('FluxDown 地址和访问令牌尚未配置'), { statusCode: 503, creationUncertain: false });
+    }
+    let url, token;
+    try {
+      const base = cleanBaseUrl(config.fluxdownBaseUrl);
+      url = new URL(`${base}${pathname.startsWith('/') ? pathname : `/${pathname}`}`);
+      token = validateFluxdownToken(config.fluxdownToken);
+    } catch {
+      throw Object.assign(new Error('FluxDown 连接配置无效，请检查已保存的地址和访问令牌'), { statusCode: 503, creationUncertain: false });
+    }
+    if (shutdown.signal.aborted) throw Object.assign(new Error('兼容桥正在停止，请稍后重试'), { statusCode: 503, creationUncertain: false });
+    const timeout = AbortSignal.timeout(Math.max(1000, Number(config.timeoutSeconds || 20) * 1000));
+    let response, text;
+    try {
+      response = await fetchImpl(url, {
+        ...init,
+        signal: AbortSignal.any([shutdown.signal, timeout, ...(init.signal ? [init.signal] : [])]),
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/json',
+          ...(init.body ? { 'content-type': 'application/json' } : {}),
+          ...(init.headers || {}),
+        },
+      });
+      text = await response.text();
+    } catch {
+      throw Object.assign(new Error('无法完成 FluxDown API 请求，请检查连接和访问权限'), { statusCode: 502, creationUncertain: true });
+    }
+    if (!response.ok) {
+      // Never forward upstream messages: they may echo URLs or credentials.
+      const status = response.status >= 400 && response.status < 600 ? response.status : 502;
+      throw Object.assign(new Error(`FluxDown API 请求失败（HTTP ${status}）`), { statusCode: status, creationUncertain: status >= 500 });
+    }
     let data;
     try { data = text ? JSON.parse(text) : {}; }
-    catch { throw Object.assign(new Error(`FluxDown returned non-JSON data (HTTP ${response.status}); check the API address`), { statusCode: 502 }); }
-    if (!response.ok) {
-      const message = String(data?.message ?? data?.error ?? `FluxDown returned HTTP ${response.status}`);
-      throw Object.assign(new Error(message), { statusCode: response.status >= 400 && response.status < 600 ? response.status : 502 });
-    }
+    catch { throw Object.assign(new Error(`FluxDown returned non-JSON data (HTTP ${response.status}); check the API address`), { statusCode: 502, creationUncertain: true }); }
     return data;
+  }
+
+  const migration = createMigrationController({
+    stateFile: options.migrationStateFile,
+    getConfig: () => {
+      const current = snapshotConfig();
+      if (shutdown.signal.aborted) current.migration.enabled = false;
+      return current;
+    },
+    getTask: (id, config, { signal } = {}) => fluxdown(`/api/v1/tasks/${encodeURIComponent(id)}`, { signal }, config),
+    openRpc,
+    ...(options.migrationPollIntervalMs === undefined ? {} : { pollIntervalMs: options.migrationPollIntervalMs }),
+    ...(options.migrationMoveTimeoutMs === undefined ? {} : { moveTimeoutMs: options.migrationMoveTimeoutMs }),
+  });
+
+  function startMigration() {
+    if (shutdown.signal.aborted) return Promise.resolve();
+    const starting = migration.start();
+    starts.add(starting);
+    starting.then(() => starts.delete(starting), () => starts.delete(starting));
+    return starting;
+  }
+
+  function saveConfig(update) {
+    const result = configWrites.then(async () => {
+      if (shutdown.signal.aborted) throw Object.assign(new Error('兼容桥正在停止，未保存新配置'), { statusCode: 503 });
+      const next = await update(snapshotConfig());
+      if (shutdown.signal.aborted) throw Object.assign(new Error('兼容桥正在停止，未保存新配置'), { statusCode: 503 });
+      await persist(next);
+      cfg = next;
+      await startMigration();
+    });
+    configWrites = result.catch(() => {});
+    return result;
   }
 
   async function listTasks() {
@@ -395,17 +514,18 @@ export function createBridge(initialConfig, options = {}) {
   }
 
   async function createTask(body) {
+    const config = snapshotConfig();
     const params = body?.params || {};
     const { url } = validateDownloadUrl(params.url ?? body?.url);
 
     const requestedDirectory = String(body?.parent_folder_id ?? params.parent_folder_id ?? '');
-    if (requestedDirectory && requestedDirectory !== cfg.directoryId) {
+    if (requestedDirectory && requestedDirectory !== config.directoryId) {
       throw Object.assign(new Error('unknown FluxDown destination directory; select the bridge download folder again'), { statusCode: 400 });
     }
-    const request = { url, segments: Math.max(1, Math.min(64, n(cfg.segments, 8))) };
+    const request = { url, segments: Math.max(1, Math.min(64, n(config.segments, 8))) };
     const fileName = String(body?.file_name ?? body?.name ?? params.fileName ?? '').trim();
     if (fileName) request.fileName = fileName;
-    const saveDir = String(cfg.saveDir || '').trim();
+    const saveDir = String(config.saveDir || '').trim();
     if (saveDir) request.saveDir = saveDir;
     for (const [source, target] of [['cookies', 'cookies'], ['referrer', 'referrer'], ['userAgent', 'userAgent'], ['proxyUrl', 'proxyUrl'], ['checksum', 'checksum']]) {
       const value = params[source] ?? body?.[source];
@@ -419,18 +539,35 @@ export function createBridge(initialConfig, options = {}) {
       request.headers = headers;
     }
 
-    const result = await fluxdown('/api/v1/tasks', { method: 'POST', body: JSON.stringify(request) });
-    const id = String(result?.taskId ?? result?.id ?? result?.task?.id ?? '');
-    if (!id) throw Object.assign(new Error('FluxDown created a task but returned no taskId'), { statusCode: 502 });
+    const ticket = await migration.prepare(config);
+    if (!saveDir && ticket?.sourceDir) request.saveDir = ticket.sourceDir;
+    let id;
+    try {
+      const result = await fluxdown('/api/v1/tasks', { method: 'POST', body: JSON.stringify(request) }, config);
+      id = String(result?.taskId ?? result?.id ?? result?.task?.id ?? '');
+      if (!id) throw Object.assign(new Error('FluxDown created a task but returned no taskId'), { statusCode: 502, creationUncertain: true });
+    } catch (error) {
+      await migration.creationFailed(ticket).catch(() => {});
+      if (error?.creationUncertain) {
+        throw Object.assign(new Error('FluxDown 下载创建结果未知，请先在 FluxDown 核对任务，勿重复提交。'), { statusCode: 502 });
+      }
+      throw error;
+    }
+    let migrationWarning = '';
+    try { await migration.created(ticket, id); }
+    catch { migrationWarning = '下载已创建，但自动迁移无法登记；请先在 FluxDown 核对任务，勿重复提交。'; }
     return {
-      kind: 'drive#task',
-      id,
-      type: 'user#download-url',
-      name: fileName || url,
-      file_name: fileName || url,
-      file_size: String(body?.file_size ?? '0'),
-      phase: 'PHASE_TYPE_PENDING',
-      params: { ...params, url, target: cfg.deviceTarget, parent_folder_id: cfg.directoryId },
+      task: {
+        kind: 'drive#task',
+        id,
+        type: 'user#download-url',
+        name: fileName || url,
+        file_name: fileName || url,
+        file_size: String(body?.file_size ?? '0'),
+        phase: 'PHASE_TYPE_PENDING',
+        params: { ...params, url, target: config.deviceTarget, parent_folder_id: config.directoryId },
+      },
+      ...(migrationWarning ? { migrationWarning } : {}),
     };
   }
 
@@ -443,7 +580,7 @@ export function createBridge(initialConfig, options = {}) {
     const localPath = pathname === API_PREFIX ? '/' : pathname.startsWith(`${API_PREFIX}/`) ? pathname.slice(API_PREFIX.length) : pathname;
 
     if (localPath === '/healthz' && req.method === 'GET') {
-      sendJson(res, 200, { ok: true, name: 'fluxdown-thunder-bridge', version: '0.1.0-7' });
+      sendJson(res, 200, { ok: true, name: 'fluxdown-thunder-bridge', version: '0.1.0-8' });
       return;
     }
     if (pathname === '/' && req.method === 'GET') {
@@ -483,8 +620,8 @@ export function createBridge(initialConfig, options = {}) {
           return;
         }
         if (localPath === '/device/download_paths' && req.method === 'GET') {
-          const realPath = cfg.saveDir || '/downloads';
-          sendJson(res, 200, [{ Id: cfg.directoryId, RealPath: realPath, FileName: path.basename(realPath) || 'downloads', Kind: 'drive#folder' }]);
+          const realPath = await actualDirectory();
+          sendJson(res, 200, [{ Id: cfg.directoryId, RealPath: realPath, FileName: path.posix.basename(realPath.replace(/\/+$/, '')) || 'downloads', Kind: 'drive#folder' }]);
           return;
         }
         if (localPath === '/device/v1/get_config' && req.method === 'GET') {
@@ -492,15 +629,16 @@ export function createBridge(initialConfig, options = {}) {
           return;
         }
         if (localPath === '/drive/v1/files' && req.method === 'GET') {
+          const realPath = await actualDirectory();
           const parentId = parsed.searchParams.get('parent_id') || '';
           const files = parentId && parentId !== '*' ? [] : [{
             id: cfg.directoryId,
-            name: path.basename(cfg.saveDir || '/downloads') || 'downloads',
+            name: path.posix.basename(realPath.replace(/\/+$/, '')) || 'downloads',
             kind: 'drive#folder',
             parent_id: '',
             phase: 'PHASE_TYPE_COMPLETE',
             size: '0',
-            params: { RealPath: cfg.saveDir || '/downloads', is_write: 'true' },
+            params: { RealPath: realPath, is_write: 'true' },
           }];
           sendJson(res, 200, { kind: 'drive#fileList', files, next_page_token: '' });
           return;
@@ -539,8 +677,12 @@ export function createBridge(initialConfig, options = {}) {
         }
         if (localPath === '/drive/v1/task' && req.method === 'POST') {
           const body = await readJson(req);
-          const task = await createTask(body);
-          sendJson(res, 200, { HttpStatus: 0, task });
+          const result = await createTask(body);
+          sendJson(res, 200, {
+            HttpStatus: 0,
+            task: result.task,
+            ...(result.migrationWarning ? { migration_warning: result.migrationWarning } : {}),
+          });
           return;
         }
         if (localPath === '/drive/v1/task' && req.method === 'PATCH') {
@@ -570,15 +712,21 @@ export function createBridge(initialConfig, options = {}) {
   }
 
   const adminHtml = String.raw`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FluxDown 迅雷兼容桥</title>
-<style>body{font:15px system-ui,sans-serif;max-width:760px;margin:30px auto;padding:0 16px;color:#172033}label{display:block;margin:14px 0 5px;font-weight:600}input,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #bbc4d1;border-radius:6px}button{margin-top:14px;padding:10px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font-weight:700}small{color:#526175}.box{padding:16px;background:#f2f6fb;border-radius:10px}.state{margin:12px 0;white-space:pre-wrap}</style>
+<style>body{font:15px system-ui,sans-serif;max-width:760px;margin:30px auto;padding:0 16px;color:#172033}label{display:block;margin:14px 0 5px;font-weight:600}input,textarea{box-sizing:border-box;width:100%;padding:10px;border:1px solid #bbc4d1;border-radius:6px}input[type=checkbox]{width:auto;margin-right:8px}button{margin-top:14px;padding:10px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font-weight:700}small{display:block;color:#526175}.box{padding:16px;background:#f2f6fb;border-radius:10px}.state{margin:12px 0;white-space:pre-wrap;overflow-wrap:anywhere}</style>
 <h1>FluxDown 迅雷兼容桥</h1><p>DB Online 的迅雷 API 请求会被转换为 FluxDown 管理 API 请求。API 端口：2346。</p>
 <div class="box"><label>管理令牌（安装时设置的值）</label><input id="adm" type="password" autocomplete="off"><button type="button" onclick="loadCfg()">载入配置</button><button type="button" onclick="testConnection()">测试 FluxDown 连接</button><div id="state" class="state"></div></div>
-<form id="form"><label>FluxDown HTTP API 地址</label><input id="base" placeholder="http://192.168.1.2:17800" required><label>FluxDown 访问令牌</label><input id="token" type="password" autocomplete="new-password" placeholder="留空则保持已保存的值"><small>访问令牌仅保存在此 FPK 的私有配置文件中，不会返回给浏览器或资源站。</small><label>下载保存目录（FluxDown 所在主机上的路径）</label><input id="dir" placeholder="例如 /vol1/Downloads"><label>分段数（1–64）</label><input id="segments" type="number" min="1" max="64" value="8"><label>允许调用的来源网段（每行一条 CIDR）</label><textarea id="cidrs" rows="5"></textarea><small>默认允许局域网和 Docker 私有网段。部署后建议收紧到 DB Online 容器所在网段。</small><button type="submit">保存配置</button></form>
+<form id="form"><label>FluxDown HTTP API 地址</label><input id="base" placeholder="http://192.168.1.2:17800" required><label>FluxDown 访问令牌</label><input id="token" type="password" autocomplete="new-password" placeholder="留空则保持已保存的值"><small>访问令牌仅保存在此 FPK 的私有配置文件中，不会返回给浏览器或资源站。</small>
+<label>下载保存目录（FluxDown 可见路径）</label><input id="dir" placeholder="留空使用 FluxDown 默认目录"><button type="button" onclick="getDownloadDirectory()">获取 FluxDown 下载目录</button><small>查询使用已保存的地址与令牌。获取后填入上方，点击保存才会应用；不会修改 FluxDown 的全局设置。</small>
+<label><input id="moveEnabled" type="checkbox">下载完成后自动迁移</label><label>迁移目标目录（FluxDown 可见的绝对路径）</label><input id="moveTarget" placeholder="例如 /completed"><small>默认关闭。仅登记启用后经本桥新建的任务，已有登记任务在重新启用后继续；目标改动只影响新任务。目标与下载目录不能互为父子目录。容器部署需先将目标目录挂载给 FluxDown，并授予它读写权限。</small>
+<label>分段数（1–64）</label><input id="segments" type="number" min="1" max="64" value="8"><label>允许调用的来源网段（每行一条 CIDR）</label><textarea id="cidrs" rows="5"></textarea><small>默认允许局域网和 Docker 私有网段。部署后建议收紧到 DB Online 容器所在网段。</small><button type="submit">保存配置</button></form>
+<h2>自动迁移状态</h2><button type="button" onclick="loadMigrationStatus()">刷新迁移状态</button><div id="moves" class="state">载入配置后可查看。</div><small>需要 FluxDown 支持官方任务迁移功能。结果不明时只核对任务位置，不自动重发；目标已确认也不代表旧源清理或 BT 做种恢复一定成功，可在 FluxDown 中核查。</small>
 <script>
 const $=id=>document.getElementById(id);const stored=localStorage.getItem('bridgeAdminToken');if(stored)$('adm').value=stored;
-async function loadCfg(){const t=$('adm').value.trim();if(!t){$('state').textContent='请输入管理令牌';return}const r=await fetch('/admin/api/config',{headers:{'x-bridge-admin':t}});const d=await r.json();if(!r.ok){$('state').textContent=d.error||'读取失败';return}localStorage.setItem('bridgeAdminToken',t);$('base').value=d.fluxdownBaseUrl||'';$('dir').value=d.saveDir||'';$('segments').value=d.segments||8;$('cidrs').value=(d.trustedCidrs||[]).join('\n');$('token').placeholder=d.fluxdownTokenConfigured?'已保存；留空可保持不变':'请粘贴 FluxDown token';$('state').textContent='配置已载入；FluxDown token '+(d.fluxdownTokenConfigured?'已保存':'尚未配置')}
-document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();const t=$('adm').value.trim();const r=await fetch('/admin/api/config',{method:'POST',headers:{'content-type':'application/json','x-bridge-admin':t},body:JSON.stringify({fluxdownBaseUrl:$('base').value.trim(),fluxdownToken:$('token').value,saveDir:$('dir').value.trim(),segments:Number($('segments').value),trustedCidrs:$('cidrs').value.split(/\n|,/).map(x=>x.trim()).filter(Boolean)})});const d=await r.json();$('state').textContent=r.ok?'保存成功；如改了监听参数请重启应用':(d.error||'保存失败');if(r.ok){$('token').value='';await loadCfg()}});
+async function loadCfg(){try{const t=$('adm').value.trim();if(!t){$('state').textContent='请输入管理令牌';return}const r=await fetch('/admin/api/config',{headers:{'x-bridge-admin':t}});const d=await r.json();if(!r.ok){$('state').textContent=d.error||'读取失败';return}localStorage.setItem('bridgeAdminToken',t);$('base').value=d.fluxdownBaseUrl||'';$('dir').value=d.saveDir||'';$('moveEnabled').checked=Boolean(d.migration&&d.migration.enabled);$('moveTarget').value=d.migration&&d.migration.targetDir||'';$('segments').value=d.segments||8;$('cidrs').value=(d.trustedCidrs||[]).join('\n');$('token').placeholder=d.fluxdownTokenConfigured?'已保存；留空可保持不变':'请粘贴 FluxDown token';$('state').textContent='配置已载入；FluxDown token '+(d.fluxdownTokenConfigured?'已保存':'尚未配置');await loadMigrationStatus()}catch{$('state').textContent='读取失败，请检查桥接服务连接'}}
+document.querySelector('#form').addEventListener('submit',async e=>{e.preventDefault();try{const t=$('adm').value.trim();const r=await fetch('/admin/api/config',{method:'POST',headers:{'content-type':'application/json','x-bridge-admin':t},body:JSON.stringify({fluxdownBaseUrl:$('base').value.trim(),fluxdownToken:$('token').value,saveDir:$('dir').value.trim(),migration:{enabled:$('moveEnabled').checked,targetDir:$('moveTarget').value.trim()},segments:Number($('segments').value),trustedCidrs:$('cidrs').value.split(/\n|,/).map(x=>x.trim()).filter(Boolean)})});const d=await r.json();if(r.ok){$('token').value='';await loadCfg();$('state').textContent='配置已保存；迁移状态见下方'}else $('state').textContent=d.error||'保存失败'}catch{$('state').textContent='保存结果未确认，请重新载入配置'}});
 async function testConnection(){const t=$('adm').value.trim();const r=await fetch('/admin/api/test',{method:'POST',headers:{'x-bridge-admin':t}});const d=await r.json();$('state').textContent=r.ok?('连接成功：'+(d.name||'FluxDown')+' '+(d.version||'')):('连接失败：'+(d.error||'未知错误'))}
+async function getDownloadDirectory(){try{const r=await fetch('/admin/api/download-directory',{method:'POST',headers:{'x-bridge-admin':$('adm').value.trim()}});const d=await r.json();if(r.ok){$('dir').value=d.saveDir;$('state').textContent='已获取 FluxDown 默认目录：'+d.saveDir+'；保存配置后应用'}else $('state').textContent=d.error||'目录获取失败；可手动填写'}catch{$('state').textContent='目录获取失败，请检查桥接服务连接'}}
+async function loadMigrationStatus(){try{const r=await fetch('/admin/api/migrations',{headers:{'x-bridge-admin':$('adm').value.trim()}});const d=await r.json();if(!r.ok){$('moves').textContent=d.error||'状态读取失败';return}const labels={creating:'创建待确认',creation_unknown:'创建结果待核实',tracked:'等待下载完成',move_requested:'迁移请求中',unknown:'迁移结果待核实',done:'目标位置已确认',failed:'迁移失败',blocked:'已暂停'};const rows=(d.records||[]).map(x=>(x.taskId||x.id)+' · '+(labels[x.state]||x.state)+'\n目标：'+x.targetDir+'\n'+(x.message||''));$('moves').textContent=(d.enabled?'自动迁移已开启':'自动迁移已关闭')+(d.error?'\n'+d.error:'')+'\n'+(rows.join('\n\n')||'尚无登记任务')}catch{$('moves').textContent='状态读取失败，请检查桥接服务连接'}}
 </script></html>`;
 
   function adminHandler(req, res) {
@@ -593,9 +741,31 @@ async function testConnection(){const t=$('adm').value.trim();const r=await fetc
         fluxdownBaseUrl: cfg.fluxdownBaseUrl,
         fluxdownTokenConfigured: Boolean(cfg.fluxdownToken),
         saveDir: cfg.saveDir,
+        migration: { ...cfg.migration },
         segments: cfg.segments,
         trustedCidrs: cfg.trustedCidrs,
       });
+      return;
+    }
+    if (parsed.pathname === '/admin/api/migrations' && req.method === 'GET') {
+      sendJson(res, 200, { ...migration.status(), enabled: cfg.migration.enabled });
+      return;
+    }
+    if (parsed.pathname === '/admin/api/download-directory' && req.method === 'POST') {
+      void (async () => {
+        try {
+          const config = snapshotConfig();
+          if (!config.fluxdownBaseUrl || !config.fluxdownToken) throw new Error('请先保存 FluxDown 地址和访问令牌');
+          const result = await queryDefaultDirectory(config, shutdown.signal);
+          sendJson(res, 200, { ...result, source: 'FluxDown' });
+        } catch (error) {
+          const message = error?.kind === 'unsupported' ? '当前 FluxDown 不支持目录查询接口；请升级 FluxDown 或手动填写'
+            : error?.kind === 'auth' ? 'FluxDown 拒绝访问，请检查已保存的访问令牌'
+            : error?.kind ? '无法通过 FluxDown 获取目录；请检查连接、版本和访问权限，或手动填写'
+            : String(error?.message || '目录获取失败');
+          sendJson(res, 502, { error: message });
+        }
+      })();
       return;
     }
     if (parsed.pathname === '/admin/api/test' && req.method === 'POST') {
@@ -608,14 +778,22 @@ async function testConnection(){const t=$('adm').value.trim();const r=await fetc
       void (async () => {
         try {
           const body = await readJson(req);
-          const next = { ...cfg };
-          if (body.fluxdownBaseUrl !== undefined) next.fluxdownBaseUrl = body.fluxdownBaseUrl ? cleanBaseUrl(body.fluxdownBaseUrl) : '';
-          if (typeof body.fluxdownToken === 'string' && body.fluxdownToken.trim()) next.fluxdownToken = body.fluxdownToken.trim();
-          if (body.saveDir !== undefined) next.saveDir = String(body.saveDir || '').trim();
-          if (body.segments !== undefined) next.segments = Math.max(1, Math.min(64, n(body.segments, 8)));
-          if (Array.isArray(body.trustedCidrs) && body.trustedCidrs.length) next.trustedCidrs = body.trustedCidrs.map(String);
-          await persist(next);
-          cfg = next;
+          await saveConfig(next => {
+            if (body.fluxdownBaseUrl !== undefined) next.fluxdownBaseUrl = body.fluxdownBaseUrl ? cleanBaseUrl(body.fluxdownBaseUrl) : '';
+            if (typeof body.fluxdownToken === 'string' && body.fluxdownToken.trim()) next.fluxdownToken = validateFluxdownToken(body.fluxdownToken);
+            if (body.saveDir !== undefined) next.saveDir = String(body.saveDir || '').trim();
+            if (body.migration !== undefined) next.migration = validateMigrationConfig(body.migration);
+            if (next.migration.enabled && next.saveDir) {
+              const source = validateDirectory(next.saveDir);
+              const target = next.migration.targetDir;
+              if (source !== target && (source.startsWith(`${target}/`) || target.startsWith(`${source}/`))) {
+                throw new Error('下载目录与迁移目标不能互为父子目录');
+              }
+            }
+            if (body.segments !== undefined) next.segments = Math.max(1, Math.min(64, n(body.segments, 8)));
+            if (Array.isArray(body.trustedCidrs) && body.trustedCidrs.length) next.trustedCidrs = body.trustedCidrs.map(String);
+            return next;
+          });
           sendJson(res, 200, { ok: true });
         } catch (error) {
           sendJson(res, Number(error?.statusCode) || 400, { error: String(error?.message || 'invalid config') });
@@ -631,8 +809,25 @@ async function testConnection(){const t=$('adm').value.trim();const r=await fetc
   return {
     apiServer,
     adminServer,
-    getConfig: () => ({ ...cfg }),
-    async setConfig(next) { await persist(next); cfg = { ...next }; },
+    getConfig: snapshotConfig,
+    async setConfig(next) { await saveConfig(() => ({ ...next, migration: validateMigrationConfig(next.migration) })); },
+    migration,
+    start: startMigration,
+    stop() {
+      if (stopPromise) return stopPromise;
+      shutdown.abort();
+      const closing = [apiServer, adminServer].map(server => new Promise(resolve => server.close(resolve)));
+      const deadline = setTimeout(() => { apiServer.closeAllConnections(); adminServer.closeAllConnections(); }, 4000);
+      deadline.unref();
+      stopPromise = (async () => {
+        // A save or startup that already entered initialization must settle
+        // before releasing the migration lock. Shutdown also gates every send.
+        await configWrites;
+        await Promise.allSettled([...starts]);
+        await Promise.all([...closing, migration.stop()]);
+      })().finally(() => { clearTimeout(deadline); });
+      return stopPromise;
+    },
   };
 }
 
@@ -642,7 +837,9 @@ async function main() {
   const initial = loadOrCreateConfig(configFile, adminTokenFile);
   const bridge = createBridge(initial, {
     persistConfig: async next => writePrivateFile(configFile, `${JSON.stringify(next, null, 2)}\n`),
+    migrationStateFile: path.join(path.dirname(configFile), 'migration-state.json'),
   });
+  await bridge.start();
   const apiPort = Number(initial.apiPort) || 2346;
   const adminPort = Number(initial.adminPort) || 2347;
   bridge.apiServer.listen(apiPort, initial.apiListen || '0.0.0.0', () => {
@@ -652,7 +849,8 @@ async function main() {
     console.log(`Local admin listening on ${initial.adminListen || '0.0.0.0'}:${adminPort}`);
     console.log(`Admin token is stored in ${adminTokenFile}; secrets are not logged.`);
   });
-  const stop = () => { bridge.apiServer.close(); bridge.adminServer.close(); };
+  let stopping;
+  const stop = () => { stopping ||= bridge.stop().catch(() => { console.error('Bridge shutdown did not finish cleanly; migration results require verification.'); process.exitCode = 1; }); };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
 }

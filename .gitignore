@@ -8,6 +8,8 @@
 # Runtime secrets and mutable application state
 bridge-config.json
 admin-token.txt
+migration-state.json
+migration-state.json.*
 *.log
 .env
 .env.*

@@ -59,8 +59,10 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
             unpack(payload, target)
     assert (target / 'server.mjs').is_file(), 'Server must be at the installed target root'
     assert (target / 'server.mjs').read_bytes() == (project / 'app/server.mjs').read_bytes(), 'Package contains stale server code'
-    for name in ['bridge-config.json', 'admin-token.txt']:
-        assert not list(metadata.rglob(name)) and not list(target.rglob(name)), f'Private runtime file packaged: {name}'
+    for source in (project / 'app').glob('*.mjs'):
+        assert (target / source.name).read_bytes() == source.read_bytes(), f'Stale packaged module: {source.name}'
+    for pattern in ['bridge-config.json*', 'admin-token.txt*', 'migration-state.json*']:
+        assert not list(metadata.rglob(pattern)) and not list(target.rglob(pattern)), f'Private runtime file packaged: {pattern}'
     ui = json.loads((target / 'ui' / 'config').read_text())
     for key in ui['.url']:
         assert len(key) <= 32 and key.startswith('fluxdown-thunder-bridge')
@@ -83,6 +85,7 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
     subprocess.run(['bash', str(metadata / 'cmd/install_callback')], env=env, check=True, capture_output=True)
     cfg = json.loads((home / 'bridge-config.json').read_text())
     assert cfg['adminToken'] == env['wizard_admin_token'], 'Installation did not persist the chosen token'
+    assert cfg['migration'] == {'enabled': False, 'targetDir': ''}, 'Migration must default to disabled'
     cfg.update({
         'apiListen': '127.0.0.1', 'apiPort': api_port, 'adminListen': '127.0.0.1', 'adminPort': admin_port,
         'apiToken': '0123456789abcdef' * 4,  # A legacy v0.1.0-1 API key.
@@ -90,6 +93,12 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
         'saveDir': '/downloads/upgrade-check', 'segments': 12, 'trustedCidrs': ['127.0.0.0/8'],
     })
     (home / 'bridge-config.json').write_text(json.dumps(cfg))
+    # A disabled upgrade must preserve private migration records without trying
+    # to connect to the configured (intentionally unreachable) upstream.
+    migration_file = home / 'migration-state.json'
+    migration_sentinel = b'{"upgradeRetentionCheck":true}\n'
+    migration_file.write_bytes(migration_sentinel)
+    migration_file.chmod(0o600)
     expected_config = dict(cfg)
     for hook in ['upgrade_init', 'upgrade_callback']:
         subprocess.run(['bash', str(metadata / 'cmd' / hook)], env=env, check=True, capture_output=True)
@@ -110,6 +119,8 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
                 assert json.load(response)['ok']
         cfg = json.loads((home / 'bridge-config.json').read_text())
         assert all(cfg.get(key) == value for key, value in expected_config.items()), 'Upgrade or startup changed saved settings'
+        assert migration_file.read_bytes() == migration_sentinel, 'Disabled upgrade/startup modified migration records'
+        assert not (home / 'migration-state.json.lock').exists(), 'Disabled migration must not acquire a lock'
         with urllib.request.urlopen(f'http://127.0.0.1:{api_port}/', timeout=4) as response:
             page = response.read().decode('utf8')
         match = re.search(r'function\s+uiauth\([^)]*\)\s*\{\s*return\s*"([^"]+)"', page)
@@ -142,6 +153,7 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
             public_cfg = json.load(response)
             assert public_cfg['fluxdownTokenConfigured']
             assert public_cfg['saveDir'] == expected_config['saveDir']
+            assert public_cfg['migration']['enabled'] is False
             assert 'adminToken' not in public_cfg and 'apiToken' not in public_cfg
         run('stop')
         run('status', 3)
@@ -157,4 +169,4 @@ with tempfile.TemporaryDirectory(prefix='.verify-', dir=project) as folder:
             sentinel.wait(timeout=5)
     finally:
         run('stop')
-    print('FPK verified: metadata, payload, portable archive permissions, install wizard token, upgrade configuration retention, homepage JWT authentication, ed2k resource pre-parsing, start/status/stop, private config, stale PID protection.')
+    print('FPK verified: metadata, payload modules, portable archive permissions, install wizard token, upgrade configuration/migration-record retention, migration disabled by default, homepage JWT authentication, ed2k resource pre-parsing, start/status/stop, private config, stale PID protection.')
