@@ -77,7 +77,7 @@ test('protects Thunder API with source allowlist and pan-auth', async t => {
   const bridge = createBridge({
     apiListen: '127.0.0.1', apiPort: 0, adminListen: '127.0.0.1', adminPort: 0,
     fluxdownBaseUrl: 'http://127.0.0.1:1', fluxdownToken: 'not-used', apiToken: 'secret',
-    trustedCidrs: [],
+    trustedCidrs: [], saveDir: '/downloads',
   });
   const port = await listen(bridge.apiServer);
   t.after(() => close(bridge.apiServer));
@@ -361,7 +361,7 @@ test('reports missing configuration, upstream authentication errors and non-JSON
   const f = await fixture(t, () => response);
   const info = await fetch(`${f.base}/drive/v1/about`, { headers: f.headers });
   assert.equal(info.status, 401);
-  assert.match((await info.json()).error, /invalid access key/);
+  assert.match((await info.json()).error, /HTTP 401/);
   response = new Response('<html>Wrong service</html>');
   const badEndpoint = await fetch(`${f.adminBase}/admin/api/test`, { method: 'POST', headers: { 'x-bridge-admin': 'admin-secret' } });
   assert.equal(badEndpoint.status, 502);

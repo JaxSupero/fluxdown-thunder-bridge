@@ -114,12 +114,14 @@ test('rejects malformed and non-file ed2k links without forwarding or logging th
   assert.equal(f.upstream.length, 0);
 });
 
-test('preserves FluxDown errors after an ed2k URL passes bridge validation', async t => {
-  const f = await fixture(t, () => Response.json({ message: 'upstream ed2k unavailable' }, { status: 422 }));
+test('preserves FluxDown rejection status without forwarding raw ed2k error details', async t => {
+  const f = await fixture(t, () => Response.json({ message: 'upstream ed2k unavailable; Bearer test-upstream-token' }, { status: 422 }));
   const url = `ed2k://|file|sample.bin|123|${hash}|/`;
   const response = await f.post('/drive/v1/task', { params: { url } });
   assert.equal(response.status, 422);
-  assert.equal((await response.json()).error, 'upstream ed2k unavailable');
+  const error = (await response.json()).error;
+  assert.match(error, /HTTP 422/);
+  assert.ok(!error.includes('test-upstream-token') && !error.includes('upstream ed2k unavailable'));
   assert.equal(f.upstream.length, 1);
   assert.equal(f.upstream[0].body.url, url);
 });
