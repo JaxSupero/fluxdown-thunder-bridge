@@ -351,7 +351,7 @@ test('serves executable admin UI and persists config without exposing secrets', 
   await context.testConnection();
   assert.match(element('state').textContent, /连接成功/);
   assert.equal(f.upstream.at(-1).headers.authorization, 'Bearer upstream-secret');
-  const config = (await (await fetch(`${f.adminBase}/admin/api/config`, { headers: { 'x-bridge-admin': 'admin-secret' } })).text());
+  const config = await (await fetch(`${f.adminBase}/admin/api/config`, { headers: { 'x-bridge-admin': 'admin-secret' } })).text();
   assert.ok(!config.includes('upstream-secret'));
   assert.ok(!config.includes('bridge-secret'));
 });
