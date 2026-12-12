@@ -330,7 +330,7 @@ test('serves executable admin UI and persists config without exposing secrets', 
   const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const elements = new Map();
   const element = id => {
-    if (!elements.has(id)) elements.set(id, { value: '', addEventListener: (type, callback) => { elements.get(id)[type] = callback; } });
+    if (!elements.has(id)) elements.set(id, { value: '', dataset: {}, addEventListener: (type, callback) => { elements.get(id)[type] = callback; } });
     return elements.get(id);
   };
   const context = vm.createContext({
@@ -351,7 +351,7 @@ test('serves executable admin UI and persists config without exposing secrets', 
   await context.testConnection();
   assert.match(element('state').textContent, /连接成功/);
   assert.equal(f.upstream.at(-1).headers.authorization, 'Bearer upstream-secret');
-  const config = await (await fetch(`${f.adminBase}/admin/api/config`, { headers: { 'x-bridge-admin': 'admin-secret' } })).text();
+  const config = (await (await fetch(`${f.adminBase}/admin/api/config`, { headers: { 'x-bridge-admin': 'admin-secret' } })).text());
   assert.ok(!config.includes('upstream-secret'));
   assert.ok(!config.includes('bridge-secret'));
 });

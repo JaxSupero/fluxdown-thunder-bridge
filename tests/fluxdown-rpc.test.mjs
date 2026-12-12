@@ -181,7 +181,7 @@ test('Bearer upgrade, base-path /rpc and exact hello precede stats and move ackn
   assert.equal(Buffer.from(f.requests[0].headers['sec-websocket-key'], 'base64').length, 16);
   assert.deepEqual(peer.requests, [{
     jsonrpc: '2.0', id: 'hello', method: 'system.hello', params: {
-      clientName: 'fluxdown-thunder-bridge', clientVersion: '0.1.0-8',
+      clientName: 'fluxdown-thunder-bridge', clientVersion: '0.1.0-9',
       minProtocolVersion: 19, maxProtocolVersion: 36, requestedRole: 'agent', capabilities: [],
     },
   }]);

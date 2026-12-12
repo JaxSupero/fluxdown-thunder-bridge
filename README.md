@@ -41,7 +41,7 @@ DB Online → http://192.168.1.2:2346（迅雷兼容 API）→ FluxDown 管理 A
 ```bash
 node --test tests/*.test.mjs
 bash scripts/build-fpk.sh
-python3 scripts/verify-fpk.py dist/fnos-fluxdown-thunder-bridge_v0.1.0-8.fpk
+python3 scripts/verify-fpk.py dist/fnos-fluxdown-thunder-bridge_v0.1.0-9.fpk
 ```
 
 构建需要 fnOS 官方 `fnpack` 和 Python 3。运行服务只依赖 fnOS 应用中心的 Node.js v24；不依赖 Docker。
@@ -49,6 +49,10 @@ python3 scripts/verify-fpk.py dist/fnos-fluxdown-thunder-bridge_v0.1.0-8.fpk
 构建产物位于 `dist/`，附带 SHA-256 校验文件。默认使用 `fnpack build --nosign` 生成供本机测试的未签名包；安装时需允许本地未签名应用。如果系统强制要求开发者签名，需提供自己的开发者证书后重新构建。脚本不会创建或修改证书；已有证书时可用 `FPK_SIGN=1 bash scripts/build-fpk.sh` 构建签名包。
 
 `verify-fpk.py` 先检查外层包和内层应用文件的目录、普通文件及生命周期脚本权限，再在临时目录解包，使用随机回环端口验证安装初始化、升级配置保留、首页 JWT 鉴权、启动、状态、停止、私有配置权限和过期 PID 保护。此验证模拟生命周期脚本，不覆盖 fnOS 应用中心的实际升级事务、权限处理和回滚；不会安装到 fnOS 应用中心或创建真实下载任务。
+
+## v0.1.0-9 管理页交互优化
+
+管理页改为响应式卡片布局，重新分组 FluxDown 地址、令牌、目录和自动迁移设置，并增加状态徽标、操作结果颜色和更清晰的帮助文字。所有操作按钮支持悬停高光、鼠标及键盘点击的缩放动画和操作中的旋转反馈；操作期间会暂时禁用操作按钮，避免重复提交和相互覆盖。保存成功后重新载入实际配置，刷新失败会单独提示，不会自动重复保存。页面遵循系统的 `prefers-reduced-motion` 设置，减少动态效果时不会影响功能。
 
 ## v0.1.0-8 下载目录与完成后迁移
 

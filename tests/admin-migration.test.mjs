@@ -141,13 +141,19 @@ test('admin UI applies detected directories only on save and defaults migration 
   const source = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const elements = new Map();
   const element = id => {
-    if (!elements.has(id)) elements.set(id, { value: '', checked: false, textContent: '', addEventListener(type, callback) { this[type] = callback; } });
+    if (!elements.has(id)) elements.set(id, { value: '', checked: false, textContent: '', dataset: {}, addEventListener(type, callback) { this[type] = callback; } });
     return elements.get(id);
   };
+  const storage = new Map();
+  let configResponseGate;
   const context = vm.createContext({
     document: { getElementById: element, querySelector: id => element(id.slice(1)) },
-    localStorage: { getItem: () => null, setItem() {} },
-    fetch: (url, init) => fetch(new URL(url, f.admin), init),
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    fetch: async (url, init) => {
+      const response = await fetch(new URL(url, f.admin), init);
+      if (url === '/admin/api/config' && !init.method && configResponseGate) await configResponseGate;
+      return response;
+    },
   });
   new vm.Script(source).runInContext(context);
   element('adm').value = 'admin-private-token';
@@ -162,6 +168,20 @@ test('admin UI applies detected directories only on save and defaults migration 
   assert.deepEqual(f.persisted.at(-1).migration, { enabled: false, targetDir: f.destination });
   assert.equal(f.persisted.at(-1).fluxdownToken, 'upstream-private-token');
   assert.equal(f.calls.filter(x => x.method === 'daemon.task.moveStorage').length, 0);
+  element('cidrs').value = '';
+  element('segments').value = '';
+  await element('form').submit({ preventDefault() {} });
+  assert.equal(element('cidrs').value, '127.0.0.0/8', 'display the retained allowlist after saving an empty field');
+  assert.equal(element('segments').value, 1, 'display the segment count normalized by the server');
+  assert.match(element('token').placeholder, /已保存/);
+  assert.equal(element('saveButton').disabled, false);
+  let releaseConfigResponse;
+  configResponseGate = new Promise(resolve => { releaseConfigResponse = resolve; });
+  const pendingRead = context.readConfiguration();
+  element('adm').value = 'not-yet-verified-token';
+  releaseConfigResponse();
+  await pendingRead;
+  assert.equal(storage.get('bridgeAdminToken'), 'admin-private-token', 'cache only the credential used by the successful request');
   assert.ok(!html.includes('upstream-private-token'));
   await assert.rejects(fs.stat(f.stateFile), { code: 'ENOENT' });
 });

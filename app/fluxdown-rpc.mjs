@@ -200,7 +200,7 @@ class RpcConnection {
         socket.on('end', this.onDisconnect);
         socket.on('close', this.onDisconnect);
         this.sendRpc('hello', 'system.hello', {
-          clientName: 'fluxdown-thunder-bridge', clientVersion: '0.1.0-8',
+          clientName: 'fluxdown-thunder-bridge', clientVersion: '0.1.0-9',
           minProtocolVersion: MIN_PROTOCOL_VERSION, maxProtocolVersion: MAX_PROTOCOL_VERSION,
           requestedRole: 'agent', capabilities: [],
         }, { hello: true }).then(result => this.finishHello(result), error => this.fail(error));
